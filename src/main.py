@@ -17,7 +17,9 @@ from pathlib import Path
 from types import FrameType
 from zoneinfo import ZoneInfo
 
-from asken_client import AskenClient, LoginError
+import requests
+
+from asken_client import AskenClient, LoginError, VerificationRequired
 from audit import audit_day
 from azure_client import AzureClient
 from fetch import fetch_day
@@ -67,6 +69,9 @@ class Config:
     verify_threshold_kcal: int
     track_days: int
     interval_seconds: int
+    login_retry_seconds: int
+    verification_poll_seconds: int
+    verification_wait_seconds: int
     data_dir: Path
     run_once: bool
     target_date: dt.date | None
@@ -89,6 +94,13 @@ class Config:
             verify_threshold_kcal=_int_env("VERIFY_THRESHOLD_KCAL", 0),
             track_days=_int_env("ASKEN_TRACK_DAYS", 1),
             interval_seconds=_int_env("INTERVAL_SECONDS", 1),
+            login_retry_seconds=_int_env("LOGIN_RETRY_SECONDS", 1),
+            verification_poll_seconds=_int_env(
+                "VERIFICATION_POLL_SECONDS", 1
+            ),
+            verification_wait_seconds=_int_env(
+                "VERIFICATION_WAIT_SECONDS", 1
+            ),
             data_dir=Path(os.environ["DATA_DIR"]),
             run_once=os.environ.get("RUN_ONCE", "").lower()
             in ("1", "true", "yes"),
@@ -108,19 +120,25 @@ def target_dates(config: Config, today: dt.date) -> list[dt.date]:
     return [today - dt.timedelta(days=i) for i in days_back]
 
 
-def run_cycle(config: Config, client: AskenClient, azure: AzureClient) -> None:
+def run_cycle(
+    config: Config, client: AskenClient, azure: AzureClient
+) -> bool:
     """取得・照合・保存の 1 サイクルを実行する。
 
     日ごとの失敗は他の日に影響させない。取得に失敗した日も、保存済みのデータがあれば
-    照合する。
+    照合する。ログインに失敗した (本人認証の待ちと通信障害を含む) ときは、取得も照合も
+    せずに False を返す。そうでなければ True を返す。
     """
     dates = [d.isoformat() for d in target_dates(config, _now().date())]
     logger.info("Cycle started: dates=%s", ", ".join(dates))
     try:
         client.login()
-    except LoginError:
+    except VerificationRequired as e:
+        logger.warning("Asken email verification is pending: %s", e)
+        return False
+    except (LoginError, requests.RequestException):
         logger.exception("Login to asken.jp failed")
-        return
+        return False
 
     for date_str in dates:
         try:
@@ -140,6 +158,45 @@ def run_cycle(config: Config, client: AskenClient, azure: AzureClient) -> None:
         except Exception:
             logger.exception("Audit failed for %s", date_str)
     logger.info("Cycle finished")
+    return True
+
+
+def wait_for_verification_code(config: Config, client: AskenClient) -> str:
+    """認証コードのファイルが置かれるまで待ち、置かれたら本人認証を完了する。
+
+    待っている間は、ファイルの有無を `verification_poll_seconds` ごとに調べるだけで、
+    資格情報もコードも送らない。ファイルが置かれたら、同じセッションでコードを送る。
+    コードが拒否されたときは、新しいコードを待ち続ける。待機は
+    `verification_wait_seconds` までで、超えたら諦める。
+
+    戻り値は "completed" (本人認証を完了した)、"failed" (通信やセッションの失敗)、
+    "timed_out" (上限まで待ってもコードが置かれなかった)、"shutdown" (停止の要求)。
+    """
+    logger.info(
+        "Waiting for the verification code file: polling every %s seconds "
+        "for up to %s seconds",
+        config.verification_poll_seconds,
+        config.verification_wait_seconds,
+    )
+    waited = 0
+    while waited < config.verification_wait_seconds:
+        if client.code_ready:
+            try:
+                client.complete_verification()
+            except VerificationRequired as e:
+                logger.warning("Asken email verification is pending: %s", e)
+            except (LoginError, requests.RequestException):
+                logger.exception("Email verification failed")
+                return "failed"
+            else:
+                return "completed"
+        if _shutdown.wait(config.verification_poll_seconds):
+            return "shutdown"
+        waited += config.verification_poll_seconds
+    logger.warning(
+        "Gave up waiting for the verification code after %s seconds", waited
+    )
+    return "timed_out"
 
 
 def _request_shutdown(signum: int, frame: FrameType | None) -> None:
@@ -162,24 +219,42 @@ def main() -> None:
     signal.signal(signal.SIGINT, _request_shutdown)
 
     with (
-        AskenClient(config.asken_username, config.asken_password) as client,
+        AskenClient(
+            config.asken_username,
+            config.asken_password,
+            cookie_path=config.data_dir / "session_cookies.json",
+            code_path=config.data_dir / "verification_code.txt",
+        ) as client,
         AzureClient(
             config.azure_endpoint, config.azure_api_key, sleep=_shutdown.wait
         ) as azure,
     ):
+        gave_up_waiting = False
         while not _shutdown.is_set():
+            wait_seconds = config.interval_seconds
             try:
-                run_cycle(config, client, azure)
+                if run_cycle(config, client, azure):
+                    gave_up_waiting = False
+                else:
+                    wait_seconds = config.login_retry_seconds
+                    waits_for_code = (
+                        client.awaiting_code
+                        and not config.run_once
+                        and not gave_up_waiting
+                    )
+                    if waits_for_code:
+                        outcome = wait_for_verification_code(config, client)
+                        if outcome == "completed":
+                            continue
+                        gave_up_waiting = outcome == "timed_out"
             except Exception:
                 # 1 サイクルの失敗で常駐プロセスを落としてはならない。
                 logger.exception("Unexpected error during cycle")
 
             if config.run_once:
                 break
-            logger.info(
-                "Sleeping %s seconds until next cycle", config.interval_seconds
-            )
-            if _shutdown.wait(config.interval_seconds):
+            logger.info("Sleeping %s seconds until next cycle", wait_seconds)
+            if _shutdown.wait(wait_seconds):
                 break
 
 
