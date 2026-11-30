@@ -91,7 +91,13 @@ class AskenClient:
         self.password = password
         self.cookie_path = cookie_path
         self.code_path = code_path
+        self.awaiting_code = False
         self._restore_cookies()
+
+    @property
+    def code_ready(self) -> bool:
+        """認証コードのファイルが置かれているか。通信はしない。"""
+        return self.code_path is not None and self.code_path.exists()
 
     def __enter__(self) -> AskenClient:
         return self
@@ -118,6 +124,7 @@ class AskenClient:
         本人認証のページで待っている間は、認証メールを再送しないよう資格情報を送り直さない。
         認証できたときは、`cookie_path` があれば Cookie を保存する。
         """
+        self.awaiting_code = False
         r = self.session.get(f"{BASE_URL}/login", timeout=30)
         r.raise_for_status()
         if _is_verification_page(r):
@@ -151,10 +158,28 @@ class AskenClient:
             raise LoginError("Login failed (no logout link found in response)")
         self._save_cookies()
 
+    def complete_verification(self) -> None:
+        """同じセッションで `/login/verify` を取得し、ファイルの認証コードを送る。
+
+        資格情報は送り直さない。本人認証のページが得られず、認証済みでもなければ
+        (セッションが失効したときなど) LoginError を送出し、コードのファイルは消さない。
+        コードがない、または拒否されたときは VerificationRequired を送出する。
+        """
+        r = self.session.get(f"{BASE_URL}/login/verify", timeout=30)
+        r.raise_for_status()
+        if _is_verification_page(r):
+            self._complete_verification(r)
+        elif r.history and _has_logout_link(r.text):
+            self.awaiting_code = False
+            self._save_cookies()
+        else:
+            raise LoginError("Verification page not available")
+
     def _complete_verification(self, page: requests.Response) -> None:
         """本人認証のページに、ファイルの認証コードを送って認証を完了する。"""
         self._save_cookies()
         code = self._read_code()
+        self.awaiting_code = not code
         if not code:
             if self.code_path is None:
                 raise VerificationRequired("Email verification code required")

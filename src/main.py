@@ -70,6 +70,8 @@ class Config:
     track_days: int
     interval_seconds: int
     login_retry_seconds: int
+    verification_poll_seconds: int
+    verification_wait_seconds: int
     data_dir: Path
     run_once: bool
     target_date: dt.date | None
@@ -93,6 +95,12 @@ class Config:
             track_days=_int_env("ASKEN_TRACK_DAYS", 1),
             interval_seconds=_int_env("INTERVAL_SECONDS", 1),
             login_retry_seconds=_int_env("LOGIN_RETRY_SECONDS", 1),
+            verification_poll_seconds=_int_env(
+                "VERIFICATION_POLL_SECONDS", 1
+            ),
+            verification_wait_seconds=_int_env(
+                "VERIFICATION_WAIT_SECONDS", 1
+            ),
             data_dir=Path(os.environ["DATA_DIR"]),
             run_once=os.environ.get("RUN_ONCE", "").lower()
             in ("1", "true", "yes"),
@@ -153,6 +161,44 @@ def run_cycle(
     return True
 
 
+def wait_for_verification_code(config: Config, client: AskenClient) -> str:
+    """認証コードのファイルが置かれるまで待ち、置かれたら本人認証を完了する。
+
+    待っている間は、ファイルの有無を `verification_poll_seconds` ごとに調べるだけで、
+    資格情報もコードも送らない。ファイルが置かれたら、同じセッションでコードを送る。
+    コードが拒否されたときは、新しいコードを待ち続ける。待機は
+    `verification_wait_seconds` までで、超えたら諦める。
+
+    戻り値は "completed" (本人認証を完了した)、"failed" (通信やセッションの失敗)、
+    "timed_out" (上限まで待ってもコードが置かれなかった)、"shutdown" (停止の要求)。
+    """
+    logger.info(
+        "Waiting for the verification code file: polling every %s seconds "
+        "for up to %s seconds",
+        config.verification_poll_seconds,
+        config.verification_wait_seconds,
+    )
+    waited = 0
+    while waited < config.verification_wait_seconds:
+        if client.code_ready:
+            try:
+                client.complete_verification()
+            except VerificationRequired as e:
+                logger.warning("Asken email verification is pending: %s", e)
+            except (LoginError, requests.RequestException):
+                logger.exception("Email verification failed")
+                return "failed"
+            else:
+                return "completed"
+        if _shutdown.wait(config.verification_poll_seconds):
+            return "shutdown"
+        waited += config.verification_poll_seconds
+    logger.warning(
+        "Gave up waiting for the verification code after %s seconds", waited
+    )
+    return "timed_out"
+
+
 def _request_shutdown(signum: int, frame: FrameType | None) -> None:
     """現在のサイクルの終了後にメインループを止めるよう要求するシグナルハンドラ。"""
     logger.info(
@@ -183,11 +229,24 @@ def main() -> None:
             config.azure_endpoint, config.azure_api_key, sleep=_shutdown.wait
         ) as azure,
     ):
+        gave_up_waiting = False
         while not _shutdown.is_set():
             wait_seconds = config.interval_seconds
             try:
-                if not run_cycle(config, client, azure):
+                if run_cycle(config, client, azure):
+                    gave_up_waiting = False
+                else:
                     wait_seconds = config.login_retry_seconds
+                    waits_for_code = (
+                        client.awaiting_code
+                        and not config.run_once
+                        and not gave_up_waiting
+                    )
+                    if waits_for_code:
+                        outcome = wait_for_verification_code(config, client)
+                        if outcome == "completed":
+                            continue
+                        gave_up_waiting = outcome == "timed_out"
             except Exception:
                 # 1 サイクルの失敗で常駐プロセスを落としてはならない。
                 logger.exception("Unexpected error during cycle")

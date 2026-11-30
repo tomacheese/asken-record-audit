@@ -546,3 +546,131 @@ def test_no_files_are_written_without_paths(tmp_path, monkeypatch):
     make_client(session).login()
 
     assert list(tmp_path.iterdir()) == []
+
+
+# --- 認証コードの待機後の本人認証 (complete_verification) ---
+
+
+def test_code_ready_reflects_the_code_file(paths):
+    client = AskenClient("user@example.com", "s3cret-pass", **paths)
+    assert client.code_ready is False
+
+    paths["code_path"].write_text(CODE, encoding="utf-8")
+
+    assert client.code_ready is True
+
+
+def test_code_ready_is_false_without_code_path():
+    assert AskenClient("user@example.com", "s3cret-pass").code_ready is False
+
+
+def test_complete_verification_gets_verify_page_and_posts_code_only(paths):
+    paths["code_path"].write_text(CODE, encoding="utf-8")
+    session = FakeSession(
+        get_responses=[verify_page()],
+        post_responses=[logged_in_response()],
+    )
+
+    make_client(session, **paths).complete_verification()
+
+    assert [url for url, _ in session.get_calls] == [
+        "https://www.asken.jp/login/verify"
+    ]
+    assert [(url, kw["data"]) for url, kw in session.post_calls] == [
+        (
+            "https://www.asken.jp/login/verify",
+            {"_csrfToken": "vtok456", "LoginVerification[code]": CODE},
+        )
+    ]
+    assert not paths["code_path"].exists()
+
+
+def test_complete_verification_saves_cookies_and_clears_awaiting(paths):
+    paths["code_path"].write_text(CODE, encoding="utf-8")
+    session = FakeSession(
+        get_responses=[verify_page()],
+        post_responses=[logged_in_response()],
+    )
+    session.cookies.set("sid", "v", domain="www.asken.jp", path="/")
+    client = make_client(session, **paths)
+    client.awaiting_code = True
+
+    client.complete_verification()
+
+    assert client.awaiting_code is False
+    assert os.stat(paths["cookie_path"]).st_mode & 0o777 == 0o600
+
+
+def test_complete_verification_without_code_raises_without_post(paths):
+    session = FakeSession(get_responses=[verify_page()])
+    client = make_client(session, **paths)
+
+    with pytest.raises(VerificationRequired, match="code required"):
+        client.complete_verification()
+
+    assert session.post_calls == []
+    assert client.awaiting_code is True
+
+
+def test_complete_verification_rejected_code_stops_awaiting(paths):
+    paths["code_path"].write_text(CODE, encoding="utf-8")
+    session = FakeSession(
+        get_responses=[verify_page()],
+        post_responses=[FakeResponse(VERIFY_PAGE, url=VERIFY_URL)],
+    )
+    client = make_client(session, **paths)
+
+    with pytest.raises(
+        VerificationRequired, match="^Email verification code was rejected$"
+    ):
+        client.complete_verification()
+
+    assert client.awaiting_code is False
+    assert not paths["code_path"].exists()
+
+
+def test_complete_verification_returns_when_already_authenticated(paths):
+    paths["code_path"].write_text(CODE, encoding="utf-8")
+    session = FakeSession(
+        get_responses=[
+            FakeResponse(
+                LOGGED_IN_PAGE,
+                url="https://www.asken.jp/",
+                history=[FakeResponse()],
+            )
+        ],
+    )
+
+    make_client(session, **paths).complete_verification()
+
+    assert session.post_calls == []
+    assert paths["code_path"].read_text(encoding="utf-8") == CODE
+
+
+def test_complete_verification_keeps_code_when_session_has_expired(paths):
+    paths["code_path"].write_text(CODE, encoding="utf-8")
+    session = FakeSession(get_responses=[login_page()])
+
+    with pytest.raises(LoginError) as excinfo:
+        make_client(session, **paths).complete_verification()
+
+    assert str(excinfo.value) == "Verification page not available"
+    assert session.post_calls == []
+    assert paths["code_path"].read_text(encoding="utf-8") == CODE
+
+
+def test_login_sets_awaiting_code_only_while_the_code_is_missing(paths):
+    session = FakeSession(
+        get_responses=[verify_page(), verify_page()],
+        post_responses=[logged_in_response()],
+    )
+    client = make_client(session, **paths)
+
+    with pytest.raises(VerificationRequired):
+        client.login()
+    assert client.awaiting_code is True
+
+    paths["code_path"].write_text(CODE, encoding="utf-8")
+    client.login()
+
+    assert client.awaiting_code is False
