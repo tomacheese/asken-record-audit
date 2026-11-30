@@ -7,9 +7,10 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 import pytest
+import requests
 
 import main
-from asken_client import LoginError
+from asken_client import LoginError, VerificationRequired
 
 REQUIRED_ENV = {
     "ASKEN_USERNAME": "user@example.com",
@@ -21,6 +22,7 @@ REQUIRED_ENV = {
     "VERIFY_THRESHOLD_KCAL": "150",
     "ASKEN_TRACK_DAYS": "3",
     "INTERVAL_SECONDS": "86400",
+    "LOGIN_RETRY_SECONDS": "900",
     "DATA_DIR": "/data",
 }
 TODAY = dt.datetime(2026, 10, 24, 9, 0, tzinfo=ZoneInfo("Asia/Tokyo"))
@@ -59,6 +61,7 @@ def make_config(**overrides):
         verify_threshold_kcal=150,
         track_days=3,
         interval_seconds=86400,
+        login_retry_seconds=900,
         data_dir=Path("/data"),
         run_once=False,
         target_date=None,
@@ -127,6 +130,21 @@ def test_config_parses_run_once(env, value, expected):
             "INTERVAL_SECONDS",
             "x",
             "INTERVAL_SECONDS must be an integer >= 1, got 'x'",
+        ),
+        (
+            "LOGIN_RETRY_SECONDS",
+            "0",
+            "LOGIN_RETRY_SECONDS must be an integer >= 1, got '0'",
+        ),
+        (
+            "LOGIN_RETRY_SECONDS",
+            "-1",
+            "LOGIN_RETRY_SECONDS must be an integer >= 1, got '-1'",
+        ),
+        (
+            "LOGIN_RETRY_SECONDS",
+            "x",
+            "LOGIN_RETRY_SECONDS must be an integer >= 1, got 'x'",
         ),
         (
             "VERIFY_THRESHOLD_KCAL",
@@ -277,11 +295,55 @@ def test_run_cycle_stops_when_login_fails(cycle, caplog):
     )
 
     with caplog.at_level(logging.ERROR, logger="asken-record-audit"):
-        main.run_cycle(make_config(), client, mock.Mock())
+        result = main.run_cycle(make_config(), client, mock.Mock())
 
+    assert result is False
     fetch_day.assert_not_called()
     audit_day.assert_not_called()
     assert "Login to asken.jp failed" in caplog.text
+
+
+def test_run_cycle_returns_true_after_a_full_cycle(cycle):
+    assert main.run_cycle(make_config(), mock.Mock(), mock.Mock()) is True
+
+
+def test_run_cycle_warns_without_traceback_when_verification_is_pending(
+    cycle, caplog
+):
+    fetch_day, audit_day = cycle
+    client = mock.Mock()
+    client.login.side_effect = VerificationRequired(
+        "Email verification code required: "
+        "write it to /data/verification_code.txt"
+    )
+
+    with caplog.at_level(logging.INFO, logger="asken-record-audit"):
+        result = main.run_cycle(make_config(), client, mock.Mock())
+
+    assert result is False
+    fetch_day.assert_not_called()
+    audit_day.assert_not_called()
+    [record] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert record.getMessage() == (
+        "Asken email verification is pending: Email verification code "
+        "required: write it to /data/verification_code.txt"
+    )
+
+
+def test_run_cycle_returns_false_on_login_network_error(cycle, caplog):
+    fetch_day, _ = cycle
+    client = mock.Mock()
+    client.login.side_effect = requests.ConnectionError("down")
+
+    with caplog.at_level(logging.ERROR, logger="asken-record-audit"):
+        result = main.run_cycle(make_config(), client, mock.Mock())
+
+    assert result is False
+    fetch_day.assert_not_called()
+    assert "Login to asken.jp failed" in caplog.text
+    assert "ConnectionError: down" in caplog.text
 
 
 def test_run_cycle_processes_only_target_date(cycle):
@@ -326,7 +388,12 @@ def test_main_builds_clients_and_runs_one_cycle_when_run_once(
     with mock.patch.object(main, "run_cycle") as run_cycle:
         main.main()
 
-    asken.assert_called_once_with("user@example.com", "pw-secret-value")
+    asken.assert_called_once_with(
+        "user@example.com",
+        "pw-secret-value",
+        cookie_path=Path("/data/session_cookies.json"),
+        code_path=Path("/data/verification_code.txt"),
+    )
     azure.assert_called_once_with(
         "https://example.test/openai/v1",
         "key-secret-value",
@@ -364,6 +431,7 @@ def test_main_runs_next_cycle_after_a_failed_one(
         if len(sleeps) == 0:
             raise RuntimeError("boom")
         main._request_shutdown(signal.SIGTERM, None)
+        return True
 
     def wait(seconds):
         sleeps.append(seconds)
@@ -378,6 +446,45 @@ def test_main_runs_next_cycle_after_a_failed_one(
         main.main()
 
     assert cycle_mock.call_count == 2
+    assert sleeps == [86400, 86400]
+
+
+def _sleeps_for_cycle_results(results):
+    """各サイクルの結果を返しながら、待機した秒数を集める。最後の結果の後に停止する。"""
+    sleeps = []
+    remaining = list(results)
+
+    def run_cycle(config, client, azure):
+        result = remaining.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        if not remaining:
+            main._request_shutdown(signal.SIGTERM, None)
+        return result
+
+    def wait(seconds):
+        sleeps.append(seconds)
+        return main._shutdown.is_set()
+
+    with (
+        mock.patch.object(main, "run_cycle", side_effect=run_cycle),
+        mock.patch.object(main._shutdown, "wait", side_effect=wait),
+    ):
+        main.main()
+    return sleeps
+
+
+def test_main_waits_login_retry_seconds_after_a_failed_login(
+    env, no_signal_handlers, clients
+):
+    assert _sleeps_for_cycle_results([False, True]) == [900, 86400]
+
+
+def test_main_waits_interval_seconds_after_an_unexpected_error(
+    env, no_signal_handlers, clients
+):
+    sleeps = _sleeps_for_cycle_results([RuntimeError("boom"), True])
+
     assert sleeps == [86400, 86400]
 
 
