@@ -18,18 +18,21 @@ on:
       - opened
       - synchronize
       - reopened
-      - closed
+  push:
+    branches:
+      - main
+      - master
 
 concurrency:
   # event_name を含めることで、pull_request と pull_request_target の実行が互いにキャンセルされないようにする
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
 
 jobs:
   post-approval-request:
     name: Post approval request
     runs-on: ubuntu-latest
-    # 承認依頼のコメントは fork PR にだけ投稿する (closed では不要)
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository && github.event.action != 'closed'
+    # 承認依頼のコメントは fork PR にだけ投稿する
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
     continue-on-error: true
     permissions:
       issues: write
@@ -62,8 +65,8 @@ jobs:
     needs: post-approval-request
     # 承認依頼の投稿結果にかかわらず常に実行する
     if: always()
-    # Environment による手動承認が必要なのは、closed 以外の fork PR だけ
-    environment: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository && github.event.action != 'closed' && 'fork-pr-build' || '' }}
+    # Environment による手動承認が必要なのは、fork PR だけ
+    environment: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository && 'fork-pr-build' || '' }}
     permissions: {}
     steps:
       - name: Approval granted
@@ -72,13 +75,20 @@ jobs:
   docker-ci:
     name: Docker CI
     needs: approval-gate
-    if: always() && needs.approval-gate.result == 'success' && (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    if: always() && needs.approval-gate.result == 'success'
+    permissions:
+      contents: write
+      packages: write
+      deployments: write
+      actions: read
     uses: book000/templates/.github/workflows/reusable-docker.yml@master
     with:
       targets: >-
         [
           { imageName: "tomacheese/asken-record-audit", context: ".", file: "Dockerfile", packageName: "asken-record-audit" }
         ]
+      # push のときのみ build・push・release する（プルリクでは build のみ）
+      is-merged: ${{ github.event_name == 'push' }}
       allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository }}
     secrets:
       DOCKER_USERNAME: ${{ github.actor }}
