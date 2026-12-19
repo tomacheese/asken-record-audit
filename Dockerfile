@@ -10,7 +10,13 @@ ENV PYTHONUNBUFFERED=1 \
     ASKEN_TRACK_DAYS=3 \
     AZURE_OPENAI_DEPLOYMENT=gpt-6-luna \
     AZURE_OPENAI_VERIFY_DEPLOYMENT=gpt-6.1-terra \
-    VERIFY_THRESHOLD_KCAL=150
+    VERIFY_THRESHOLD_KCAL=150 \
+    CHROMIUM_PATH=/usr/bin/chromium
+
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
