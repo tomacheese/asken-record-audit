@@ -17,11 +17,10 @@ from pathlib import Path
 from types import FrameType
 from zoneinfo import ZoneInfo
 
-import requests
-
 from asken_client import AskenClient, LoginError, VerificationRequired
 from audit import audit_day
 from azure_client import AzureClient
+from browser import FetchError, PlaywrightBrowser
 from fetch import fetch_day
 
 JST = ZoneInfo("Asia/Tokyo")
@@ -73,6 +72,7 @@ class Config:
     verification_poll_seconds: int
     verification_wait_seconds: int
     data_dir: Path
+    chromium_path: str
     run_once: bool
     target_date: dt.date | None
 
@@ -102,6 +102,7 @@ class Config:
                 "VERIFICATION_WAIT_SECONDS", 1
             ),
             data_dir=Path(os.environ["DATA_DIR"]),
+            chromium_path=os.environ["CHROMIUM_PATH"],
             run_once=os.environ.get("RUN_ONCE", "").lower()
             in ("1", "true", "yes"),
             target_date=_target_date_env(),
@@ -136,7 +137,7 @@ def run_cycle(
     except VerificationRequired as e:
         logger.warning("Asken email verification is pending: %s", e)
         return False
-    except (LoginError, requests.RequestException):
+    except (LoginError, FetchError):
         logger.exception("Login to asken.jp failed")
         return False
 
@@ -185,7 +186,7 @@ def wait_for_verification_code(config: Config, client: AskenClient) -> str:
                 client.complete_verification()
             except VerificationRequired as e:
                 logger.warning("Asken email verification is pending: %s", e)
-            except (LoginError, requests.RequestException):
+            except (LoginError, FetchError):
                 logger.exception("Email verification failed")
                 return "failed"
             else:
@@ -222,6 +223,9 @@ def main() -> None:
         AskenClient(
             config.asken_username,
             config.asken_password,
+            browser_factory=lambda state: PlaywrightBrowser(
+                config.chromium_path, state
+            ),
             cookie_path=config.data_dir / "session_cookies.json",
             code_path=config.data_dir / "verification_code.txt",
         ) as client,

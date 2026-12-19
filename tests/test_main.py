@@ -7,10 +7,10 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 import pytest
-import requests
 
 import main
 from asken_client import LoginError, VerificationRequired
+from browser import FetchError
 
 REQUIRED_ENV = {
     "ASKEN_USERNAME": "user@example.com",
@@ -26,6 +26,7 @@ REQUIRED_ENV = {
     "VERIFICATION_POLL_SECONDS": "60",
     "VERIFICATION_WAIT_SECONDS": "10800",
     "DATA_DIR": "/data",
+    "CHROMIUM_PATH": "/usr/bin/chromium",
 }
 TODAY = dt.datetime(2026, 10, 24, 9, 0, tzinfo=ZoneInfo("Asia/Tokyo"))
 
@@ -67,6 +68,7 @@ def make_config(**overrides):
         verification_poll_seconds=60,
         verification_wait_seconds=10800,
         data_dir=Path("/data"),
+        chromium_path="/usr/bin/chromium",
         run_once=False,
         target_date=None,
     )
@@ -359,7 +361,7 @@ def test_run_cycle_warns_without_traceback_when_verification_is_pending(
 def test_run_cycle_returns_false_on_login_network_error(cycle, caplog):
     fetch_day, _ = cycle
     client = mock.Mock()
-    client.login.side_effect = requests.ConnectionError("down")
+    client.login.side_effect = FetchError("down")
 
     with caplog.at_level(logging.ERROR, logger="asken-record-audit"):
         result = main.run_cycle(make_config(), client, mock.Mock())
@@ -367,7 +369,7 @@ def test_run_cycle_returns_false_on_login_network_error(cycle, caplog):
     assert result is False
     fetch_day.assert_not_called()
     assert "Login to asken.jp failed" in caplog.text
-    assert "ConnectionError: down" in caplog.text
+    assert "FetchError: down" in caplog.text
 
 
 def test_run_cycle_processes_only_target_date(cycle):
@@ -403,6 +405,23 @@ def clients():
         yield asken, azure
 
 
+def test_main_browser_factory_launches_configured_chromium_with_state(
+    env, no_signal_handlers, clients
+):
+    env.setenv("RUN_ONCE", "1")
+    asken, _ = clients
+    state = {"cookies": []}
+
+    with mock.patch.object(main, "run_cycle"), mock.patch.object(
+        main, "PlaywrightBrowser"
+    ) as browser:
+        main.main()
+        made = asken.call_args.kwargs["browser_factory"](state)
+
+    browser.assert_called_once_with("/usr/bin/chromium", state)
+    assert made is browser.return_value
+
+
 def test_main_builds_clients_and_runs_one_cycle_when_run_once(
     env, no_signal_handlers, clients
 ):
@@ -412,9 +431,11 @@ def test_main_builds_clients_and_runs_one_cycle_when_run_once(
     with mock.patch.object(main, "run_cycle") as run_cycle:
         main.main()
 
-    asken.assert_called_once_with(
-        "user@example.com",
-        "pw-secret-value",
+    asken.assert_called_once()
+    args, kwargs = asken.call_args
+    assert args == ("user@example.com", "pw-secret-value")
+    assert kwargs.pop("browser_factory") is not None
+    assert kwargs == dict(
         cookie_path=Path("/data/session_cookies.json"),
         code_path=Path("/data/verification_code.txt"),
     )
@@ -658,7 +679,7 @@ def test_wait_keeps_waiting_for_a_new_code_after_a_rejected_one(
 
 @pytest.mark.parametrize(
     "error",
-    [LoginError("Verification page not available"), requests.Timeout("slow")],
+    [LoginError("Verification page not available"), FetchError("slow")],
 )
 def test_wait_fails_on_session_or_network_errors(waiter, caplog, error):
     client, waits = waiter

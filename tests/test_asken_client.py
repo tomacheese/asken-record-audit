@@ -1,10 +1,9 @@
-"""あすけんクライアントのテスト。ネットワークには出ず、セッションを偽物に差し替える。"""
+"""あすけんクライアントのテスト。ブラウザもネットワークも使わず、`Browser` をフェイクに差し替える。"""
 import json
 import logging
 import os
 
 import pytest
-from requests.cookies import RequestsCookieJar
 
 import asken_client
 from asken_client import (
@@ -14,10 +13,13 @@ from asken_client import (
     MealRecord,
     VerificationRequired,
 )
+from browser import FetchError
+from fake_browser import FakeBrowser, factory_for, page
 
 LOGIN_URL = "https://www.asken.jp/login"
 LOGIN_PAGE = '<form><input name="_csrfToken" value="tok123"></form>'
 LOGGED_IN_PAGE = '<a href="/logout">ログアウト</a>'
+TOP_URL = "https://www.asken.jp/"
 VERIFY_URL = "https://www.asken.jp/login/verify"
 VERIFY_PAGE = (
     '<form><input name="_csrfToken" value="vtok456">'
@@ -25,6 +27,7 @@ VERIFY_PAGE = (
 )
 VERIFY_PAGE_WITH_LOGOUT_TEXT = VERIFY_PAGE + "<a>ログアウト</a>"
 CODE = "482915"
+STATE = {"cookies": [{"name": "sid", "value": "cookie-secret"}]}
 
 MEAL_PAGE = """
 <script>
@@ -43,118 +46,106 @@ V2WspMeal.eatDatas = {
 EMPTY_MEAL_PAGE = "<script>V2WspMeal.eatDatas = {};</script>"
 
 
-class FakeResponse:
-    def __init__(self, text="", content=b"", url="", history=None):
-        self.text = text
-        self.content = content
-        self.url = url
-        self.history = history or []
-
-    def raise_for_status(self):
-        pass
-
-
 def login_page():
-    return FakeResponse(LOGIN_PAGE, url=LOGIN_URL)
-
-
-class FakeSession:
-    def __init__(self, get_responses=(), post_responses=()):
-        self.headers = {}
-        self.cookies = RequestsCookieJar()
-        self.get_responses = list(get_responses)
-        self.post_responses = list(post_responses)
-        self.get_calls = []
-        self.post_calls = []
-        self.closed = False
-
-    def get(self, url, **kwargs):
-        self.get_calls.append((url, kwargs))
-        return self.get_responses.pop(0)
-
-    def post(self, url, **kwargs):
-        self.post_calls.append((url, kwargs))
-        return self.post_responses.pop(0)
-
-    def close(self):
-        self.closed = True
-
-
-def make_client(session, **kwargs):
-    client = AskenClient("user@example.com", "s3cret-pass", **kwargs)
-    client.session = session
-    return client
+    return page(LOGIN_URL, LOGIN_PAGE)
 
 
 def verify_page():
-    return FakeResponse(VERIFY_PAGE, url=VERIFY_URL, history=[FakeResponse()])
+    return page(VERIFY_URL, VERIFY_PAGE)
 
 
-def test_login_posts_credentials_with_csrf_token():
-    session = FakeSession(
-        get_responses=[login_page()],
-        post_responses=[FakeResponse(LOGGED_IN_PAGE)],
+def logged_in_page():
+    return page(TOP_URL, LOGGED_IN_PAGE)
+
+
+def make_client(browser, **kwargs):
+    return AskenClient(
+        "user@example.com",
+        "s3cret-pass",
+        browser_factory=factory_for(browser),
+        **kwargs,
     )
 
-    make_client(session).login()
 
-    url, kwargs = session.post_calls[0]
-    assert url == "https://www.asken.jp/login"
-    assert kwargs["data"] == {
-        "_csrfToken": "tok123",
-        "CustomerMember[email]": "user@example.com",
-        "CustomerMember[passwd_plain]": "s3cret-pass",
-        "CustomerMember[autologin]": "0",
-    }
-
-
-def test_login_skips_post_when_already_logged_in():
-    session = FakeSession(
-        get_responses=[
-            FakeResponse(
-                LOGGED_IN_PAGE,
-                url="https://www.asken.jp/",
-                history=[FakeResponse()],
-            )
-        ],
+@pytest.fixture
+def paths(tmp_path):
+    return dict(
+        cookie_path=tmp_path / "session_cookies.json",
+        code_path=tmp_path / "verification_code.txt",
     )
 
-    make_client(session).login()
 
-    assert session.post_calls == []
+def test_login_submits_credentials_only():
+    browser = FakeBrowser(
+        pages={LOGIN_URL: login_page()}, submits=[logged_in_page()]
+    )
+
+    make_client(browser).login()
+
+    assert browser.submitted == [
+        {
+            "CustomerMember[email]": "user@example.com",
+            "CustomerMember[passwd_plain]": "s3cret-pass",
+        }
+    ]
+
+
+def test_login_skips_submit_when_already_logged_in():
+    browser = FakeBrowser(pages={LOGIN_URL: logged_in_page()})
+
+    make_client(browser).login()
+
+    assert browser.submitted == []
+
+
+def test_login_does_not_treat_logout_text_on_login_url_as_logged_in():
+    browser = FakeBrowser(
+        pages={LOGIN_URL: page(LOGIN_URL, LOGIN_PAGE + "<a>ログアウト</a>")},
+        submits=[logged_in_page()],
+    )
+
+    make_client(browser).login()
+
+    assert len(browser.submitted) == 1
 
 
 def test_login_without_csrf_token_raises():
-    session = FakeSession(
-        get_responses=[FakeResponse("<html></html>", url=LOGIN_URL)],
-    )
+    browser = FakeBrowser(pages={LOGIN_URL: page(LOGIN_URL, "<html></html>")})
 
-    with pytest.raises(LoginError, match="CSRF token not found on login page"):
-        make_client(session).login()
+    with pytest.raises(LoginError) as excinfo:
+        make_client(browser).login()
+
+    assert str(excinfo.value) == "CSRF token not found on login page"
 
 
 def test_login_without_logout_link_raises_without_leaking_credentials():
-    session = FakeSession(
-        get_responses=[login_page()],
-        post_responses=[FakeResponse("<html>failed</html>")],
+    browser = FakeBrowser(
+        pages={LOGIN_URL: login_page()},
+        submits=[page(TOP_URL, "<html>failed</html>")],
     )
 
     with pytest.raises(LoginError) as excinfo:
-        make_client(session).login()
+        make_client(browser).login()
 
     assert str(excinfo.value) == (
         "Login failed (no logout link found in response)"
     )
 
 
+def test_fetch_error_during_login_propagates():
+    browser = FakeBrowser(pages={LOGIN_URL: FetchError("HTTP 403 at /login")})
+
+    with pytest.raises(FetchError, match="HTTP 403 at /login"):
+        make_client(browser).login()
+
+
 def test_fetch_meal_parses_items_and_deduplicated_photos():
-    session = FakeSession(get_responses=[FakeResponse(MEAL_PAGE)])
+    url = "https://www.asken.jp/wsp/meal/lunch/2026-10-23"
+    browser = FakeBrowser(pages={url: page(url, MEAL_PAGE)})
 
-    meal = make_client(session).fetch_meal("lunch", "2026-10-23")
+    meal = make_client(browser).fetch_meal("lunch", "2026-10-23")
 
-    assert session.get_calls[0][0] == (
-        "https://www.asken.jp/wsp/meal/lunch/2026-10-23"
-    )
+    assert browser.get_urls == [url]
     assert meal == MealRecord(
         meal_type="lunch",
         meal_label="昼食",
@@ -182,9 +173,10 @@ def test_fetch_meal_parses_items_and_deduplicated_photos():
 
 
 def test_fetch_meal_returns_empty_record_for_empty_meal():
-    session = FakeSession(get_responses=[FakeResponse(EMPTY_MEAL_PAGE)])
+    url = "https://www.asken.jp/wsp/meal/sweets/2026-10-23"
+    browser = FakeBrowser(pages={url: page(url, EMPTY_MEAL_PAGE)})
 
-    meal = make_client(session).fetch_meal("sweets", "2026-10-23")
+    meal = make_client(browser).fetch_meal("sweets", "2026-10-23")
 
     assert meal == MealRecord(
         meal_type="sweets", meal_label="間食", items=[], photo_urls=[]
@@ -193,17 +185,19 @@ def test_fetch_meal_returns_empty_record_for_empty_meal():
 
 
 @pytest.mark.parametrize(
-    "page",
+    "text",
     [
         "<html>maintenance</html>",
         "<script>V2WspMeal.init();</script>",
+        LOGIN_PAGE,
     ],
 )
-def test_fetch_meal_raises_when_page_structure_is_unexpected(page):
-    session = FakeSession(get_responses=[FakeResponse(page)])
+def test_fetch_meal_raises_when_page_structure_is_unexpected(text):
+    url = "https://www.asken.jp/wsp/meal/dinner/2026-10-23"
+    browser = FakeBrowser(pages={url: page(url, text)})
 
     with pytest.raises(AskenParseError) as excinfo:
-        make_client(session).fetch_meal("dinner", "2026-10-23")
+        make_client(browser).fetch_meal("dinner", "2026-10-23")
 
     assert str(excinfo.value) == (
         "V2WspMeal.eatDatas not found on meal page: dinner 2026-10-23"
@@ -211,12 +205,12 @@ def test_fetch_meal_raises_when_page_structure_is_unexpected(page):
 
 
 def test_fetch_meal_rejects_unknown_meal_type():
-    session = FakeSession()
+    browser = FakeBrowser()
 
     with pytest.raises(ValueError, match="Unknown meal type: 'brunch'"):
-        make_client(session).fetch_meal("brunch", "2026-10-23")
+        make_client(browser).fetch_meal("brunch", "2026-10-23")
 
-    assert session.get_calls == []
+    assert browser.get_urls == []
 
 
 def test_total_energy_ignores_non_numeric_values():
@@ -235,28 +229,21 @@ def test_total_energy_ignores_non_numeric_values():
 
 
 def test_download_photo_returns_bytes():
-    photo = FakeResponse(content=b"\xff\xd8jpeg")
-    session = FakeSession(get_responses=[photo])
-
-    data = make_client(session).download_photo(
-        "/meal_photo/my_photo/aaa111/fit_380x380"
+    path = "/meal_photo/my_photo/aaa111/fit_380x380"
+    browser = FakeBrowser(
+        photos={f"https://www.asken.jp{path}": b"\xff\xd8jpeg"}
     )
 
-    assert data == b"\xff\xd8jpeg"
-    assert session.get_calls[0][0] == (
-        "https://www.asken.jp/meal_photo/my_photo/aaa111/fit_380x380"
-    )
+    assert make_client(browser).download_photo(path) == b"\xff\xd8jpeg"
 
 
-def test_context_manager_closes_session():
-    client = AskenClient("u", "p")
-    session = FakeSession()
-    client.session = session
+def test_context_manager_closes_browser():
+    browser = FakeBrowser()
 
-    with client:
+    with make_client(browser):
         pass
 
-    assert session.closed is True
+    assert browser.closed is True
 
 
 def test_meal_types_and_labels_are_consistent():
@@ -266,411 +253,321 @@ def test_meal_types_and_labels_are_consistent():
 # --- 本人認証 (メール認証コード) ---
 
 
-@pytest.fixture
-def paths(tmp_path):
-    return dict(
-        cookie_path=tmp_path / "session_cookies.json",
-        code_path=tmp_path / "verification_code.txt",
-    )
-
-
-def logged_in_response():
-    return FakeResponse(LOGGED_IN_PAGE, url="https://www.asken.jp/")
-
-
-def test_login_without_code_raises_verification_required_without_post(paths):
-    session = FakeSession(get_responses=[verify_page()])
+def test_login_without_code_raises_verification_required_without_submit(
+    paths,
+):
+    browser = FakeBrowser(pages={LOGIN_URL: verify_page()})
+    client = make_client(browser, **paths)
 
     with pytest.raises(VerificationRequired) as excinfo:
-        make_client(session, **paths).login()
+        client.login()
 
     assert str(excinfo.value) == (
         f"Email verification code required: write it to {paths['code_path']}"
     )
-    assert session.post_calls == []
+    assert client.awaiting_code is True
+    assert browser.submitted == []
+
+
+def test_login_without_code_path_raises_verification_required():
+    browser = FakeBrowser(pages={LOGIN_URL: verify_page()})
+
+    with pytest.raises(VerificationRequired) as excinfo:
+        make_client(browser).login()
+
+    assert str(excinfo.value) == "Email verification code required"
 
 
 def test_login_submits_code_from_file_and_deletes_it(paths):
     paths["code_path"].write_text(f" {CODE}\n", encoding="utf-8")
-    session = FakeSession(
-        get_responses=[verify_page()],
-        post_responses=[logged_in_response()],
+    browser = FakeBrowser(
+        pages={LOGIN_URL: verify_page()}, submits=[logged_in_page()]
     )
+    client = make_client(browser, **paths)
 
-    make_client(session, **paths).login()
+    client.login()
 
-    url, kwargs = session.post_calls[0]
-    assert url == "https://www.asken.jp/login/verify"
-    assert kwargs["data"] == {
-        "_csrfToken": "vtok456",
-        "LoginVerification[code]": CODE,
-    }
+    assert browser.submitted == [{"LoginVerification[code]": CODE}]
     assert not paths["code_path"].exists()
+    assert client.awaiting_code is False
 
 
 def test_login_treats_empty_code_file_as_missing(paths):
     paths["code_path"].write_text("  \n", encoding="utf-8")
-    session = FakeSession(get_responses=[verify_page()])
+    browser = FakeBrowser(pages={LOGIN_URL: verify_page()})
 
     with pytest.raises(VerificationRequired, match="code required"):
-        make_client(session, **paths).login()
+        make_client(browser, **paths).login()
 
-    assert session.post_calls == []
+    assert browser.submitted == []
 
 
-def test_login_post_redirected_to_verification_saves_cookies_and_waits(paths):
-    session = FakeSession(
-        get_responses=[login_page()],
-        post_responses=[verify_page()],
+def test_login_submit_redirected_to_verification_saves_state_and_waits(paths):
+    browser = FakeBrowser(
+        pages={LOGIN_URL: login_page()}, submits=[verify_page()]
     )
-    session.cookies.set(
-        "sid", "cookie-secret", domain="www.asken.jp", path="/"
-    )
+    browser.state = STATE
 
     with pytest.raises(VerificationRequired, match="code required"):
-        make_client(session, **paths).login()
+        make_client(browser, **paths).login()
 
     saved = json.loads(paths["cookie_path"].read_text(encoding="utf-8"))
-    assert [
-        (c["name"], c["value"], c["domain"], c["path"]) for c in saved
-    ] == [("sid", "cookie-secret", "www.asken.jp", "/")]
-    assert len(session.post_calls) == 1
+    assert saved == {"storage_state": STATE}
+    assert len(browser.submitted) == 1
+
+
+def test_login_does_not_treat_verification_page_as_logged_in(paths):
+    browser = FakeBrowser(
+        pages={
+            LOGIN_URL: page(VERIFY_URL, VERIFY_PAGE_WITH_LOGOUT_TEXT)
+        }
+    )
+
+    with pytest.raises(VerificationRequired, match="code required"):
+        make_client(browser, **paths).login()
+
+    assert browser.submitted == []
 
 
 def test_login_rejected_code_raises_and_deletes_code_file(paths):
     paths["code_path"].write_text(CODE, encoding="utf-8")
-    session = FakeSession(
-        get_responses=[verify_page()],
-        post_responses=[
-            FakeResponse(VERIFY_PAGE_WITH_LOGOUT_TEXT, url=VERIFY_URL)
-        ],
+    browser = FakeBrowser(
+        pages={LOGIN_URL: verify_page()},
+        submits=[page(VERIFY_URL, VERIFY_PAGE_WITH_LOGOUT_TEXT)],
     )
 
     with pytest.raises(VerificationRequired) as excinfo:
-        make_client(session, **paths).login()
+        make_client(browser, **paths).login()
 
     assert str(excinfo.value) == "Email verification code was rejected"
     assert not paths["code_path"].exists()
 
 
-def test_login_does_not_treat_verification_page_as_logged_in(paths):
-    session = FakeSession(
-        get_responses=[
-            FakeResponse(
-                VERIFY_PAGE_WITH_LOGOUT_TEXT,
-                url=VERIFY_URL,
-                history=[FakeResponse()],
-            )
-        ],
-    )
-
-    with pytest.raises(VerificationRequired):
-        make_client(session, **paths).login()
-
-    assert session.post_calls == []
-
-
-def test_login_without_code_path_raises_verification_required():
-    session = FakeSession(get_responses=[verify_page()])
-
-    with pytest.raises(
-        VerificationRequired, match="^Email verification code required$"
-    ):
-        make_client(session).login()
-
-
 def test_login_verification_page_without_csrf_token_raises(paths):
     paths["code_path"].write_text(CODE, encoding="utf-8")
-    page = FakeResponse(
-        '<input name="LoginVerification[code]">', url=VERIFY_URL
-    )
-    session = FakeSession(get_responses=[page])
+    no_csrf = page(VERIFY_URL, "<input name='LoginVerification[code]'>")
+    browser = FakeBrowser(pages={LOGIN_URL: no_csrf})
 
-    with pytest.raises(
-        LoginError, match="CSRF token not found on verification page"
-    ):
-        make_client(session, **paths).login()
+    with pytest.raises(LoginError) as excinfo:
+        make_client(browser, **paths).login()
+
+    assert str(excinfo.value) == "CSRF token not found on verification page"
+
+
+def test_fetch_error_on_code_submit_keeps_session_and_deletes_code(paths):
+    paths["code_path"].write_text(CODE, encoding="utf-8")
+    browser = FakeBrowser(
+        pages={LOGIN_URL: verify_page()}, submits=[FetchError("slow")]
+    )
+    browser.state = STATE
+
+    with pytest.raises(FetchError, match="slow"):
+        make_client(browser, **paths).login()
+
+    saved = json.loads(paths["cookie_path"].read_text(encoding="utf-8"))
+    assert saved == {"storage_state": STATE}
+    assert not paths["code_path"].exists()
+    assert browser.submitted == [{"LoginVerification[code]": CODE}]
 
 
 def test_verification_never_leaks_secrets(paths, caplog):
     paths["code_path"].write_text(CODE, encoding="utf-8")
-    session = FakeSession(
-        get_responses=[verify_page()],
-        post_responses=[FakeResponse(VERIFY_PAGE, url=VERIFY_URL)],
+    browser = FakeBrowser(
+        pages={LOGIN_URL: verify_page()},
+        submits=[page(VERIFY_URL, VERIFY_PAGE)],
     )
-    session.cookies.set(
-        "sid", "cookie-secret", domain="www.asken.jp", path="/"
-    )
+    caplog.set_level(logging.DEBUG, logger="asken-record-audit")
 
-    with caplog.at_level(logging.DEBUG):
-        with pytest.raises(VerificationRequired) as excinfo:
-            make_client(session, **paths).login()
+    with pytest.raises(VerificationRequired) as excinfo:
+        make_client(browser, **paths).login()
 
-    for secret in (CODE, "s3cret-pass", "cookie-secret", "vtok456"):
-        assert secret not in str(excinfo.value)
-        assert secret not in caplog.text
+    text = caplog.text + str(excinfo.value)
+    for secret in (CODE, "s3cret-pass", "cookie-secret"):
+        assert secret not in text
 
 
 def test_successful_verification_logs_without_code(paths, caplog):
     paths["code_path"].write_text(CODE, encoding="utf-8")
-    session = FakeSession(
-        get_responses=[verify_page()],
-        post_responses=[logged_in_response()],
+    browser = FakeBrowser(
+        pages={LOGIN_URL: verify_page()}, submits=[logged_in_page()]
     )
+    caplog.set_level(logging.INFO, logger="asken-record-audit")
 
-    with caplog.at_level(logging.INFO):
-        make_client(session, **paths).login()
+    make_client(browser, **paths).login()
 
     assert "Email verification completed" in caplog.text
     assert CODE not in caplog.text
 
 
-def test_successful_login_saves_cookies_with_mode_0600(paths):
-    session = FakeSession(
-        get_responses=[login_page()],
-        post_responses=[FakeResponse(LOGGED_IN_PAGE)],
+# --- セッション状態の保存と復元 ---
+
+
+def test_successful_login_saves_state_with_mode_0600(paths):
+    browser = FakeBrowser(
+        pages={LOGIN_URL: login_page()}, submits=[logged_in_page()]
     )
-    session.cookies.set("sid", "v", domain="www.asken.jp", path="/")
+    browser.state = STATE
 
-    make_client(session, **paths).login()
+    make_client(browser, **paths).login()
 
+    saved = json.loads(paths["cookie_path"].read_text(encoding="utf-8"))
+    assert saved == {"storage_state": STATE}
     assert os.stat(paths["cookie_path"]).st_mode & 0o777 == 0o600
 
 
-def test_cookie_file_leftover_tmp_is_reset_to_mode_0600(paths):
-    leftover = paths["cookie_path"].with_suffix(".json.tmp")
-    leftover.write_text("stale", encoding="utf-8")
-    leftover.chmod(0o644)
-    session = FakeSession(
-        get_responses=[login_page()],
-        post_responses=[FakeResponse(LOGGED_IN_PAGE)],
-    )
+def test_already_logged_in_login_saves_state(paths):
+    browser = FakeBrowser(pages={LOGIN_URL: logged_in_page()})
+    browser.state = STATE
 
-    make_client(session, **paths).login()
+    make_client(browser, **paths).login()
 
-    assert os.stat(paths["cookie_path"]).st_mode & 0o777 == 0o600
+    saved = json.loads(paths["cookie_path"].read_text(encoding="utf-8"))
+    assert saved == {"storage_state": STATE}
 
 
-def test_cookies_are_restored_on_construction(paths):
+def test_none_storage_state_does_not_overwrite_saved_file(paths):
     paths["cookie_path"].write_text(
-        json.dumps(
-            [
-                {
-                    "name": "sid",
-                    "value": "restored",
-                    "domain": "www.asken.jp",
-                    "path": "/",
-                    "secure": True,
-                    "expires": None,
-                }
-            ]
-        ),
-        encoding="utf-8",
+        json.dumps({"storage_state": STATE}), encoding="utf-8"
     )
+    browser = FakeBrowser(pages={LOGIN_URL: logged_in_page()})
+    browser.state = None
 
-    client = AskenClient("user@example.com", "s3cret-pass", **paths)
+    make_client(browser, **paths).login()
 
-    cookie = next(iter(client.session.cookies))
-    assert (cookie.name, cookie.value, cookie.domain, cookie.path) == (
-        "sid",
-        "restored",
-        "www.asken.jp",
-        "/",
+    saved = json.loads(paths["cookie_path"].read_text(encoding="utf-8"))
+    assert saved == {"storage_state": STATE}
+
+
+def test_saved_state_is_passed_to_browser_factory(paths):
+    paths["cookie_path"].write_text(
+        json.dumps({"storage_state": STATE}), encoding="utf-8"
     )
-    assert cookie.secure is True
+    factory = factory_for(FakeBrowser())
 
+    AskenClient("u", "p", browser_factory=factory, **paths)
 
-def test_restored_cookies_skip_post_when_already_logged_in(paths):
-    session = FakeSession(
-        get_responses=[
-            FakeResponse(
-                LOGGED_IN_PAGE,
-                url="https://www.asken.jp/",
-                history=[FakeResponse()],
-            )
-        ],
-    )
-
-    make_client(session, **paths).login()
-
-    assert session.post_calls == []
+    assert factory.passed == [STATE]
 
 
 @pytest.mark.parametrize(
     "content",
     [
-        b"{not json",
-        b"\xff\xfe\x00",
-        b'{"name": "sid"}',
-        b'["sid", 1]',
-        b'[{"name": "sid"}]',
-        b'[{"name": 1, "value": "v", "domain": "d", "path": "/"}]',
+        "not json",
+        "[]",
+        '[{"name": "sid", "value": "v", "domain": "d", "path": "/"}]',
+        '{"storage_state": []}',
+        '{"other": {}}',
+        "null",
     ],
 )
-def test_invalid_cookie_file_is_ignored(paths, content):
-    paths["cookie_path"].write_bytes(content)
+def test_unusable_state_file_is_ignored(paths, content):
+    paths["cookie_path"].write_text(content, encoding="utf-8")
+    factory = factory_for(FakeBrowser())
 
-    client = AskenClient("user@example.com", "s3cret-pass", **paths)
+    AskenClient("u", "p", browser_factory=factory, **paths)
 
-    assert list(client.session.cookies) == []
+    assert factory.passed == [None]
 
 
-def test_valid_cookie_entries_survive_invalid_siblings(paths):
-    paths["cookie_path"].write_text(
-        json.dumps(
-            [
-                {"name": "bad"},
-                {
-                    "name": "sid",
-                    "value": "ok",
-                    "domain": "www.asken.jp",
-                    "path": "/",
-                },
-            ]
-        ),
-        encoding="utf-8",
-    )
+def test_missing_state_file_passes_none(paths):
+    factory = factory_for(FakeBrowser())
 
-    client = AskenClient("user@example.com", "s3cret-pass", **paths)
+    AskenClient("u", "p", browser_factory=factory, **paths)
 
-    assert [c.name for c in client.session.cookies] == ["sid"]
+    assert factory.passed == [None]
 
 
 def test_no_files_are_written_without_paths(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    session = FakeSession(
-        get_responses=[login_page()],
-        post_responses=[FakeResponse(LOGGED_IN_PAGE)],
+    browser = FakeBrowser(
+        pages={LOGIN_URL: login_page()}, submits=[logged_in_page()]
     )
 
-    make_client(session).login()
+    make_client(browser).login()
 
     assert list(tmp_path.iterdir()) == []
 
 
-# --- 認証コードの待機後の本人認証 (complete_verification) ---
+# --- complete_verification ---
 
 
 def test_code_ready_reflects_the_code_file(paths):
-    client = AskenClient("user@example.com", "s3cret-pass", **paths)
+    client = make_client(FakeBrowser(), **paths)
+
     assert client.code_ready is False
-
     paths["code_path"].write_text(CODE, encoding="utf-8")
-
     assert client.code_ready is True
 
 
 def test_code_ready_is_false_without_code_path():
-    assert AskenClient("user@example.com", "s3cret-pass").code_ready is False
+    assert make_client(FakeBrowser()).code_ready is False
 
 
 def test_complete_verification_gets_verify_page_and_posts_code_only(paths):
     paths["code_path"].write_text(CODE, encoding="utf-8")
-    session = FakeSession(
-        get_responses=[verify_page()],
-        post_responses=[logged_in_response()],
+    browser = FakeBrowser(
+        pages={VERIFY_URL: verify_page()}, submits=[logged_in_page()]
     )
+    browser.state = STATE
 
-    make_client(session, **paths).complete_verification()
+    make_client(browser, **paths).complete_verification()
 
-    assert [url for url, _ in session.get_calls] == [
-        "https://www.asken.jp/login/verify"
-    ]
-    assert [(url, kw["data"]) for url, kw in session.post_calls] == [
-        (
-            "https://www.asken.jp/login/verify",
-            {"_csrfToken": "vtok456", "LoginVerification[code]": CODE},
-        )
-    ]
-    assert not paths["code_path"].exists()
+    assert browser.get_urls == [VERIFY_URL]
+    assert browser.submitted == [{"LoginVerification[code]": CODE}]
+    saved = json.loads(paths["cookie_path"].read_text(encoding="utf-8"))
+    assert saved == {"storage_state": STATE}
 
 
-def test_complete_verification_saves_cookies_and_clears_awaiting(paths):
-    paths["code_path"].write_text(CODE, encoding="utf-8")
-    session = FakeSession(
-        get_responses=[verify_page()],
-        post_responses=[logged_in_response()],
+def test_complete_verification_clears_awaiting_when_already_authenticated(
+    paths,
+):
+    browser = FakeBrowser(
+        pages={
+            LOGIN_URL: verify_page(),
+            VERIFY_URL: logged_in_page(),
+        }
     )
-    session.cookies.set("sid", "v", domain="www.asken.jp", path="/")
-    client = make_client(session, **paths)
-    client.awaiting_code = True
-
-    client.complete_verification()
-
-    assert client.awaiting_code is False
-    assert os.stat(paths["cookie_path"]).st_mode & 0o777 == 0o600
-
-
-def test_complete_verification_without_code_raises_without_post(paths):
-    session = FakeSession(get_responses=[verify_page()])
-    client = make_client(session, **paths)
-
-    with pytest.raises(VerificationRequired, match="code required"):
-        client.complete_verification()
-
-    assert session.post_calls == []
-    assert client.awaiting_code is True
-
-
-def test_complete_verification_rejected_code_stops_awaiting(paths):
-    paths["code_path"].write_text(CODE, encoding="utf-8")
-    session = FakeSession(
-        get_responses=[verify_page()],
-        post_responses=[FakeResponse(VERIFY_PAGE, url=VERIFY_URL)],
-    )
-    client = make_client(session, **paths)
-
-    with pytest.raises(
-        VerificationRequired, match="^Email verification code was rejected$"
-    ):
-        client.complete_verification()
-
-    assert client.awaiting_code is False
-    assert not paths["code_path"].exists()
-
-
-def test_complete_verification_returns_when_already_authenticated(paths):
-    paths["code_path"].write_text(CODE, encoding="utf-8")
-    session = FakeSession(
-        get_responses=[
-            FakeResponse(
-                LOGGED_IN_PAGE,
-                url="https://www.asken.jp/",
-                history=[FakeResponse()],
-            )
-        ],
-    )
-
-    make_client(session, **paths).complete_verification()
-
-    assert session.post_calls == []
-    assert paths["code_path"].read_text(encoding="utf-8") == CODE
-
-
-def test_complete_verification_keeps_code_when_session_has_expired(paths):
-    paths["code_path"].write_text(CODE, encoding="utf-8")
-    session = FakeSession(get_responses=[login_page()])
-
-    with pytest.raises(LoginError) as excinfo:
-        make_client(session, **paths).complete_verification()
-
-    assert str(excinfo.value) == "Verification page not available"
-    assert session.post_calls == []
-    assert paths["code_path"].read_text(encoding="utf-8") == CODE
-
-
-def test_login_sets_awaiting_code_only_while_the_code_is_missing(paths):
-    session = FakeSession(
-        get_responses=[verify_page(), verify_page()],
-        post_responses=[logged_in_response()],
-    )
-    client = make_client(session, **paths)
-
+    client = make_client(browser, **paths)
     with pytest.raises(VerificationRequired):
         client.login()
     assert client.awaiting_code is True
 
-    paths["code_path"].write_text(CODE, encoding="utf-8")
-    client.login()
+    client.complete_verification()
 
     assert client.awaiting_code is False
+    assert browser.submitted == []
+
+
+def test_complete_verification_without_code_raises_without_submit(paths):
+    browser = FakeBrowser(pages={VERIFY_URL: verify_page()})
+
+    with pytest.raises(VerificationRequired, match="code required"):
+        make_client(browser, **paths).complete_verification()
+
+    assert browser.submitted == []
+
+
+def test_complete_verification_rejected_code_stops_awaiting(paths):
+    paths["code_path"].write_text(CODE, encoding="utf-8")
+    browser = FakeBrowser(
+        pages={VERIFY_URL: verify_page()},
+        submits=[verify_page()],
+    )
+    client = make_client(browser, **paths)
+
+    with pytest.raises(VerificationRequired, match="was rejected"):
+        client.complete_verification()
+
+    assert client.awaiting_code is False
+
+
+def test_complete_verification_keeps_code_when_session_has_expired(paths):
+    paths["code_path"].write_text(CODE, encoding="utf-8")
+    browser = FakeBrowser(pages={VERIFY_URL: login_page()})
+
+    with pytest.raises(LoginError) as excinfo:
+        make_client(browser, **paths).complete_verification()
+
+    assert str(excinfo.value) == "Verification page not available"
+    assert paths["code_path"].read_text(encoding="utf-8") == CODE
+    assert browser.submitted == []
